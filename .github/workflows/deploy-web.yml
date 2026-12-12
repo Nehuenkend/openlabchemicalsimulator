@@ -1,0 +1,117 @@
+name: Deploy Web (Vercel)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/core/**
+      - crates/common/**
+      - crates/room/**
+      - crates/web/**
+      - vercel.json
+      - .github/workflows/deploy-web.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-web-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRUNK_VERSION: v0.22.1
+
+jobs:
+  deploy:
+    name: Build WASM & Deploy to Vercel
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate required secrets and variables
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          PIPESPLASH_API_URL: ${{ secrets.PIPESPLASH_API_URL || vars.PIPESPLASH_API_URL }}
+        run: |
+          missing=0
+          for var in VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID PIPESPLASH_API_URL; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required secret/variable: ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          case "$PIPESPLASH_API_URL" in
+            https://*) ;;
+            *)
+              echo "::warning::PIPESPLASH_API_URL does not start with https:// — browsers may block mixed-content requests from Vercel."
+              ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Trunk (${{ env.TRUNK_VERSION }})
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64) TRUNK_TARGET="x86_64-unknown-linux-gnu" ;;
+            aarch64) TRUNK_TARGET="aarch64-unknown-linux-gnu" ;;
+            *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_TARGET}.tar.gz" \
+            | tar -xzf - -C "$HOME/.cargo/bin" trunk
+          chmod +x "$HOME/.cargo/bin/trunk"
+          "$HOME/.cargo/bin/trunk" --version
+
+      - name: Build web frontend with Trunk
+        working-directory: crates/web
+        env:
+          PIPESPLASH_API_URL: ${{ secrets.PIPESPLASH_API_URL || vars.PIPESPLASH_API_URL }}
+        run: trunk build --release --locked --skip-version-check
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Vercel CLI
+        run: npm install --global vercel@latest
+
+      - name: Pull Vercel environment information
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+
+      - name: Build Vercel prebuilt output
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel build --prod --token="$VERCEL_TOKEN"
+
+      - name: Deploy prebuilt artifacts to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
