@@ -157,6 +157,7 @@ pub fn app() -> Html {
     let show_van_heerden = use_state(|| false);
     let show_pfr_axial = use_state(|| false);
     let show_activity_panel = use_state(|| false);
+    let show_leave_online_confirm = use_state(|| false);
     let user = use_state(|| ("Operador 1".to_string(), Role::Student));
     let access_mode = use_state(|| AccessMode::Editor);
     let is_read_only = *access_mode == AccessMode::Viewer;
@@ -332,192 +333,348 @@ pub fn app() -> Html {
         let online = *is_online;
         let room_code = (*room_id_state).clone();
 
-        use_effect_with((mode, online, room_code), move |&(m, is_http, ref r_id)| {
-            let mut interval_holder = None;
-            if m == ModoVista::Operando {
-                let r_id_owned = r_id.clone();
-                let poll_in_flight = std::rc::Rc::new(std::cell::Cell::new(false));
-                let current_user_name = current_user_name.clone();
-                let interval = gloo_timers::callback::Interval::new(200, move || {
-                    if is_http {
-                        if poll_in_flight.get() {
-                            return;
-                        }
-                        poll_in_flight.set(true);
-                        let poll_flag = poll_in_flight.clone();
-                        let (since, ep) = {
-                            let client = client_state_ref.borrow();
-                            (client.latest_seq_id, client.epoch)
-                        };
-                        let pending_before = *pending_commands_ref.borrow();
-                        let seq_before = *local_edit_seq_ref.borrow();
-                        let r_id_req = r_id_owned.clone();
-                        let current_user_name = current_user_name.clone();
-                        let client_state_ref = client_state_ref.clone();
-                        let pending_commands_ref = pending_commands_ref.clone();
-                        let local_edit_seq_ref = local_edit_seq_ref.clone();
-                        let history_state = history_state.clone();
-                        let latest_sample = latest_sample.clone();
-                        let latest_snapshot = latest_snapshot.clone();
-                        let active_users = active_users.clone();
-                        let recent_events = recent_events.clone();
-                        let feed_flows = feed_flows.clone();
-                        let sim_time = sim_time.clone();
-                        let speed_state = speed_state.clone();
-                        let pid_auto_state = pid_auto_state.clone();
-                        let pid_sp_state = pid_sp_state.clone();
-                        let pid_params_state = pid_params_state.clone();
-                        let manual_valve_state = manual_valve_state.clone();
-                        let access_mode_state = access_mode_state.clone();
+        use_effect_with(
+            (mode, online, room_code, current_user_name),
+            move |&(m, is_http, ref r_id, ref u_name)| {
+                let mut interval_holder = None;
+                if m == ModoVista::Operando {
+                    let r_id_owned = r_id.clone();
+                    let poll_in_flight = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let current_user_name = u_name.clone();
+                    let interval = gloo_timers::callback::Interval::new(200, move || {
+                        if is_http {
+                            if poll_in_flight.get() {
+                                return;
+                            }
+                            poll_in_flight.set(true);
+                            let poll_flag = poll_in_flight.clone();
+                            let (since, ep) = {
+                                let client = client_state_ref.borrow();
+                                (client.latest_seq_id, client.epoch)
+                            };
+                            let pending_before = *pending_commands_ref.borrow();
+                            let seq_before = *local_edit_seq_ref.borrow();
+                            let r_id_req = r_id_owned.clone();
+                            let current_user_name = current_user_name.clone();
+                            let client_state_ref = client_state_ref.clone();
+                            let pending_commands_ref = pending_commands_ref.clone();
+                            let local_edit_seq_ref = local_edit_seq_ref.clone();
+                            let history_state = history_state.clone();
+                            let latest_sample = latest_sample.clone();
+                            let latest_snapshot = latest_snapshot.clone();
+                            let active_users = active_users.clone();
+                            let recent_events = recent_events.clone();
+                            let feed_flows = feed_flows.clone();
+                            let sim_time = sim_time.clone();
+                            let speed_state = speed_state.clone();
+                            let pid_auto_state = pid_auto_state.clone();
+                            let pid_sp_state = pid_sp_state.clone();
+                            let pid_params_state = pid_params_state.clone();
+                            let manual_valve_state = manual_valve_state.clone();
+                            let access_mode_state = access_mode_state.clone();
 
-                        spawn_local(async move {
-                            let fetch_result = Transport::fetch_telemetry_http(
-                                api_base_url(),
-                                &r_id_req,
-                                since,
-                                ep,
-                            )
-                            .await;
-                            poll_flag.set(false);
-                            if let Ok(resp) = fetch_result {
-                                let mut client = client_state_ref.borrow_mut();
-                                if resp.epoch < client.epoch {
-                                    return;
+                            spawn_local(async move {
+                                let fetch_result = Transport::fetch_telemetry_http(
+                                    api_base_url(),
+                                    &r_id_req,
+                                    since,
+                                    ep,
+                                    Some(&current_user_name),
+                                )
+                                .await;
+                                poll_flag.set(false);
+                                if let Ok(resp) = fetch_result {
+                                    let mut client = client_state_ref.borrow_mut();
+                                    if resp.epoch < client.epoch {
+                                        return;
+                                    }
+                                    let had_snapshot = resp.snapshot.clone();
+                                    let had_control = resp.control_state.clone();
+                                    let had_new_samples = !resp.samples.is_empty();
+
+                                    client.apply_telemetry_response(resp);
+
+                                    let can_sync_controls = pending_before == 0
+                                        && *pending_commands_ref.borrow() == 0
+                                        && *local_edit_seq_ref.borrow() == seq_before;
+
+                                    if can_sync_controls {
+                                        speed_state.set(client.speed);
+                                    }
+                                    active_users.set(client.active_users.clone());
+                                    recent_events.set(client.recent_events.clone());
+
+                                    if let Some(active) = client
+                                        .active_users
+                                        .iter()
+                                        .find(|u| u.user_name == current_user_name)
+                                    {
+                                        access_mode_state.set(active.access_mode);
+                                    }
+
+                                    if let Some(snap) = had_snapshot {
+                                        pid_auto_state.set(snap.pid_auto);
+                                        pid_sp_state.set(snap.pid_sp_k);
+                                        pid_params_state.set((snap.kp, snap.ti, snap.td));
+                                        manual_valve_state.set(snap.latest_sample.valve_cmd_pct);
+                                        if let Some(ref ctrl) = had_control {
+                                            feed_flows.set((ctrl.flow_a, ctrl.flow_b));
+                                        } else {
+                                            feed_flows
+                                                .set(flows_from_feed(snap.f, snap.ca0, snap.cb0));
+                                        }
+                                        sim_time.set(snap.sim_time_s);
+                                        latest_sample.set(Some(snap.latest_sample.clone()));
+                                        latest_snapshot.set(client.snapshot.clone());
+                                    } else {
+                                        if had_new_samples
+                                            && let Some(last) = client.latest_sample().cloned()
+                                        {
+                                            sim_time.set(last.sim_time_s);
+                                            latest_sample.set(Some(last.clone()));
+                                            if had_control.is_none() {
+                                                if *access_mode_state == AccessMode::Viewer {
+                                                    pid_sp_state.set(last.pid_sp);
+                                                    manual_valve_state.set(last.valve_cmd_pct);
+                                                } else if *pid_auto_state {
+                                                    manual_valve_state.set(last.valve_cmd_pct);
+                                                }
+                                            }
+                                        }
+
+                                        if (can_sync_controls
+                                            || *access_mode_state == AccessMode::Viewer)
+                                            && let Some(ctrl) = had_control
+                                        {
+                                            pid_auto_state.set(ctrl.pid_auto);
+                                            pid_sp_state.set(ctrl.pid_sp_k);
+                                            pid_params_state.set((ctrl.kp, ctrl.ti, ctrl.td));
+                                            manual_valve_state.set(ctrl.valve_cmd_pct);
+                                            feed_flows.set((ctrl.flow_a, ctrl.flow_b));
+                                            latest_snapshot.set(client.snapshot.clone());
+
+                                            if !had_new_samples {
+                                                let base_sample = (*latest_sample)
+                                                    .clone()
+                                                    .or_else(|| client.latest_sample().cloned());
+                                                if let Some(mut sample) = base_sample {
+                                                    sample.ca = ctrl.ca;
+                                                    sample.cb = ctrl.cb;
+                                                    sample.t_real = ctrl.t_real;
+                                                    sample.t_measured = ctrl.t_measured;
+                                                    sample.tj = ctrl.tj;
+                                                    sample.valve_cmd_pct = ctrl.valve_cmd_pct;
+                                                    sample.pid_sp = ctrl.pid_sp_k;
+                                                    sample.stiffness_warning =
+                                                        ctrl.stiffness_warning;
+                                                    sample.batch_phase = ctrl.batch_phase;
+                                                    latest_sample.set(Some(sample));
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    history_state.set(client.recent_history(CHART_HISTORY_WINDOW));
                                 }
+                            });
+                        } else {
+                            let mut s = sala.borrow_mut();
+                            let _ = s.tick();
+                            let _ = s.tick();
+                            let t_now = s.reactor.simulation_time_seconds();
+                            sim_time.set(t_now);
+
+                            let (since, ep) = {
+                                let client = client_state_ref.borrow();
+                                (client.latest_seq_id, client.epoch)
+                            };
+                            let resp = s.telemetry_since(since, ep);
+                            if !resp.samples.is_empty() || resp.snapshot.is_some() {
                                 let had_snapshot = resp.snapshot.clone();
-                                let had_control = resp.control_state.clone();
-                                let had_new_samples = !resp.samples.is_empty();
-
+                                let mut client = client_state_ref.borrow_mut();
                                 client.apply_telemetry_response(resp);
-
-                                let can_sync_controls = pending_before == 0
-                                    && *pending_commands_ref.borrow() == 0
-                                    && *local_edit_seq_ref.borrow() == seq_before;
-
-                                if can_sync_controls {
-                                    speed_state.set(client.speed);
-                                }
-                                active_users.set(client.active_users.clone());
-                                recent_events.set(client.recent_events.clone());
-
-                                if let Some(active) = client
-                                    .active_users
-                                    .iter()
-                                    .find(|u| u.user_name == current_user_name)
-                                {
-                                    access_mode_state.set(active.access_mode);
-                                }
-
                                 if let Some(snap) = had_snapshot {
                                     pid_auto_state.set(snap.pid_auto);
                                     pid_sp_state.set(snap.pid_sp_k);
                                     pid_params_state.set((snap.kp, snap.ti, snap.td));
                                     manual_valve_state.set(snap.latest_sample.valve_cmd_pct);
-                                    if let Some(ref ctrl) = had_control {
-                                        feed_flows.set((ctrl.flow_a, ctrl.flow_b));
-                                    } else {
-                                        feed_flows.set(flows_from_feed(snap.f, snap.ca0, snap.cb0));
-                                    }
-                                    sim_time.set(snap.sim_time_s);
+                                    feed_flows.set(s.feed_flows);
+                                    active_users.set(snap.active_users.clone());
+                                    recent_events.set(snap.recent_events.clone());
                                     latest_sample.set(Some(snap.latest_sample.clone()));
-                                    latest_snapshot.set(client.snapshot.clone());
-                                } else {
-                                    if had_new_samples
-                                        && let Some(last) = client.latest_sample().cloned()
-                                    {
-                                        sim_time.set(last.sim_time_s);
-                                        latest_sample.set(Some(last.clone()));
-                                        if had_control.is_none() {
-                                            if *access_mode_state == AccessMode::Viewer {
-                                                pid_sp_state.set(last.pid_sp);
-                                                manual_valve_state.set(last.valve_cmd_pct);
-                                            } else if *pid_auto_state {
-                                                manual_valve_state.set(last.valve_cmd_pct);
-                                            }
-                                        }
+                                    latest_snapshot.set(Some(snap));
+                                } else if let Some(last) = client.latest_sample().cloned() {
+                                    if *pid_auto_state {
+                                        manual_valve_state.set(last.valve_cmd_pct);
                                     }
-
-                                    if (can_sync_controls
-                                        || *access_mode_state == AccessMode::Viewer)
-                                        && let Some(ctrl) = had_control
-                                    {
-                                        pid_auto_state.set(ctrl.pid_auto);
-                                        pid_sp_state.set(ctrl.pid_sp_k);
-                                        pid_params_state.set((ctrl.kp, ctrl.ti, ctrl.td));
-                                        manual_valve_state.set(ctrl.valve_cmd_pct);
-                                        feed_flows.set((ctrl.flow_a, ctrl.flow_b));
-                                        latest_snapshot.set(client.snapshot.clone());
-
-                                        if !had_new_samples {
-                                            let base_sample = (*latest_sample)
-                                                .clone()
-                                                .or_else(|| client.latest_sample().cloned());
-                                            if let Some(mut sample) = base_sample {
-                                                sample.ca = ctrl.ca;
-                                                sample.cb = ctrl.cb;
-                                                sample.t_real = ctrl.t_real;
-                                                sample.t_measured = ctrl.t_measured;
-                                                sample.tj = ctrl.tj;
-                                                sample.valve_cmd_pct = ctrl.valve_cmd_pct;
-                                                sample.pid_sp = ctrl.pid_sp_k;
-                                                sample.stiffness_warning = ctrl.stiffness_warning;
-                                                sample.batch_phase = ctrl.batch_phase;
-                                                latest_sample.set(Some(sample));
-                                            }
-                                        }
-                                    }
+                                    latest_sample.set(Some(last));
+                                    let snap = s.snapshot();
+                                    active_users.set(snap.active_users.clone());
+                                    recent_events.set(snap.recent_events.clone());
+                                    latest_snapshot.set(Some(snap));
                                 }
-
                                 history_state.set(client.recent_history(CHART_HISTORY_WINDOW));
                             }
-                        });
-                    } else {
-                        let mut s = sala.borrow_mut();
-                        let _ = s.tick();
-                        let _ = s.tick();
-                        let t_now = s.reactor.simulation_time_seconds();
-                        sim_time.set(t_now);
-
-                        let (since, ep) = {
-                            let client = client_state_ref.borrow();
-                            (client.latest_seq_id, client.epoch)
-                        };
-                        let resp = s.telemetry_since(since, ep);
-                        if !resp.samples.is_empty() || resp.snapshot.is_some() {
-                            let had_snapshot = resp.snapshot.clone();
-                            let mut client = client_state_ref.borrow_mut();
-                            client.apply_telemetry_response(resp);
-                            if let Some(snap) = had_snapshot {
-                                pid_auto_state.set(snap.pid_auto);
-                                pid_sp_state.set(snap.pid_sp_k);
-                                pid_params_state.set((snap.kp, snap.ti, snap.td));
-                                manual_valve_state.set(snap.latest_sample.valve_cmd_pct);
-                                feed_flows.set(s.feed_flows);
-                                active_users.set(snap.active_users.clone());
-                                recent_events.set(snap.recent_events.clone());
-                                latest_sample.set(Some(snap.latest_sample.clone()));
-                                latest_snapshot.set(Some(snap));
-                            } else if let Some(last) = client.latest_sample().cloned() {
-                                if *pid_auto_state {
-                                    manual_valve_state.set(last.valve_cmd_pct);
-                                }
-                                latest_sample.set(Some(last));
-                                let snap = s.snapshot();
-                                active_users.set(snap.active_users.clone());
-                                recent_events.set(snap.recent_events.clone());
-                                latest_snapshot.set(Some(snap));
-                            }
-                            history_state.set(client.recent_history(CHART_HISTORY_WINDOW));
                         }
-                    }
-                });
-                interval_holder = Some(interval);
-            }
+                    });
+                    interval_holder = Some(interval);
+                }
 
-            move || {
-                drop(interval_holder);
-            }
-        });
+                move || {
+                    drop(interval_holder);
+                }
+            },
+        );
+    }
+
+    {
+        let mode = *mode;
+        let online = *is_online;
+        let room_code = (*room_id_state).clone();
+        let user_name = user.0.clone();
+
+        use_effect_with(
+            (mode, online, room_code, user_name),
+            move |&(m, is_http, ref r_id, ref u_name)| {
+                let win_opt = web_sys::window();
+                let listeners = if m == ModoVista::Operando && is_http && !u_name.trim().is_empty()
+                {
+                    win_opt.as_ref().map(|win| {
+                        let sent_leave = std::rc::Rc::new(std::cell::Cell::new(false));
+
+                        let r_id_pagehide = r_id.clone();
+                        let u_name_pagehide = u_name.clone();
+                        let sent_pagehide = sent_leave.clone();
+                        let on_pagehide =
+                            Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                                if !sent_pagehide.replace(true) {
+                                    let _ = Transport::leave_room_beacon(
+                                        api_base_url(),
+                                        &r_id_pagehide,
+                                        &u_name_pagehide,
+                                    );
+                                }
+                            });
+
+                        let r_id_beforeunload = r_id.clone();
+                        let u_name_beforeunload = u_name.clone();
+                        let sent_beforeunload = sent_leave;
+                        let on_beforeunload =
+                            Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                                if !sent_beforeunload.replace(true) {
+                                    let _ = Transport::leave_room_beacon(
+                                        api_base_url(),
+                                        &r_id_beforeunload,
+                                        &u_name_beforeunload,
+                                    );
+                                }
+                            });
+
+                        let _ = win.add_event_listener_with_callback(
+                            "pagehide",
+                            on_pagehide.as_ref().unchecked_ref(),
+                        );
+                        let _ = win.add_event_listener_with_callback(
+                            "beforeunload",
+                            on_beforeunload.as_ref().unchecked_ref(),
+                        );
+
+                        (on_pagehide, on_beforeunload)
+                    })
+                } else {
+                    None
+                };
+
+                move || {
+                    if let (Some(win), Some((on_pagehide, on_beforeunload))) = (win_opt, listeners)
+                    {
+                        let _ = win.remove_event_listener_with_callback(
+                            "pagehide",
+                            on_pagehide.as_ref().unchecked_ref(),
+                        );
+                        let _ = win.remove_event_listener_with_callback(
+                            "beforeunload",
+                            on_beforeunload.as_ref().unchecked_ref(),
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    {
+        let mode = *mode;
+        let online = *is_online;
+        let room_code = (*room_id_state).clone();
+        let user_name = user.0.clone();
+
+        use_effect_with(
+            (mode, online, room_code, user_name),
+            move |&(m, is_http, ref r_id, ref u_name)| {
+                let win_opt = web_sys::window();
+                let listeners = if m == ModoVista::Operando && is_http && !u_name.trim().is_empty()
+                {
+                    win_opt.as_ref().map(|win| {
+                        let sent_leave = std::rc::Rc::new(std::cell::Cell::new(false));
+
+                        let r_id_pagehide = r_id.clone();
+                        let u_name_pagehide = u_name.clone();
+                        let sent_pagehide = sent_leave.clone();
+                        let on_pagehide =
+                            Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                                if !sent_pagehide.replace(true) {
+                                    let _ = Transport::leave_room_beacon(
+                                        api_base_url(),
+                                        &r_id_pagehide,
+                                        &u_name_pagehide,
+                                    );
+                                }
+                            });
+
+                        let r_id_beforeunload = r_id.clone();
+                        let u_name_beforeunload = u_name.clone();
+                        let sent_beforeunload = sent_leave;
+                        let on_beforeunload =
+                            Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+                                if !sent_beforeunload.replace(true) {
+                                    let _ = Transport::leave_room_beacon(
+                                        api_base_url(),
+                                        &r_id_beforeunload,
+                                        &u_name_beforeunload,
+                                    );
+                                }
+                            });
+
+                        let _ = win.add_event_listener_with_callback(
+                            "pagehide",
+                            on_pagehide.as_ref().unchecked_ref(),
+                        );
+                        let _ = win.add_event_listener_with_callback(
+                            "beforeunload",
+                            on_beforeunload.as_ref().unchecked_ref(),
+                        );
+
+                        (on_pagehide, on_beforeunload)
+                    })
+                } else {
+                    None
+                };
+
+                move || {
+                    if let (Some(win), Some((on_pagehide, on_beforeunload))) = (win_opt, listeners)
+                    {
+                        let _ = win.remove_event_listener_with_callback(
+                            "pagehide",
+                            on_pagehide.as_ref().unchecked_ref(),
+                        );
+                        let _ = win.remove_event_listener_with_callback(
+                            "beforeunload",
+                            on_beforeunload.as_ref().unchecked_ref(),
+                        );
+                    }
+                }
+            },
+        );
     }
 
     let on_select_reactor = {
@@ -846,10 +1003,50 @@ pub fn app() -> Html {
         let mode = mode.clone();
         let zoom_state = zoom_state.clone();
         let cutaway_state = cutaway_state.clone();
+        let show_leave_online_confirm = show_leave_online_confirm.clone();
+        let online = *is_online;
         Callback::from(move |()| {
+            if online {
+                show_leave_online_confirm.set(true);
+            } else {
+                zoom_state.set(1.0);
+                cutaway_state.set(false);
+                mode.set(ModoVista::Galeria);
+            }
+        })
+    };
+
+    let on_cancel_leave_online = {
+        let show_leave_online_confirm = show_leave_online_confirm.clone();
+        Callback::from(move |_| {
+            show_leave_online_confirm.set(false);
+        })
+    };
+
+    let on_confirm_leave_online = {
+        let mode = mode.clone();
+        let is_online = is_online.clone();
+        let room_id_state = room_id_state.clone();
+        let show_leave_online_confirm = show_leave_online_confirm.clone();
+        let show_activity_panel = show_activity_panel.clone();
+        let zoom_state = zoom_state.clone();
+        let cutaway_state = cutaway_state.clone();
+        let current_room_id = (*room_id_state).clone();
+        let current_user_name = user.0.clone();
+        Callback::from(move |_| {
+            show_leave_online_confirm.set(false);
+            show_activity_panel.set(false);
+            is_online.set(false);
+            room_id_state.set("LOCAL".to_string());
             zoom_state.set(1.0);
             cutaway_state.set(false);
             mode.set(ModoVista::Galeria);
+
+            let r_id = current_room_id.clone();
+            let u_name = current_user_name.clone();
+            spawn_local(async move {
+                let _ = Transport::leave_room_http(api_base_url(), &r_id, &u_name).await;
+            });
         })
     };
 
@@ -1786,6 +1983,54 @@ pub fn app() -> Html {
                             axial_ca={pfr_axial_ca}
                             axial_t={pfr_axial_t}
                         />
+                    }
+                } else {
+                    html! {}
+                }
+            }
+
+            {
+                if *show_leave_online_confirm && *is_online && *mode == ModoVista::Operando {
+                    let stop_prop = Callback::from(|e: MouseEvent| e.stop_propagation());
+                    html! {
+                        <div
+                            onclick={on_cancel_leave_online.clone()}
+                            class="fixed inset-0 z-50 bg-black/70 backdrop-blur-[3px] flex items-center justify-center p-4"
+                        >
+                            <div
+                                onclick={stop_prop}
+                                class="jf-card !bg-[#0c141d]/95 border border-[var(--line)] w-full max-w-sm p-5 shadow-2xl flex flex-col gap-4 text-[var(--ink)]"
+                            >
+                                <div class="flex items-start gap-3">
+                                    <span class="jf-dot !mr-0 mt-1.5 flex-shrink-0" />
+                                    <div class="flex flex-col gap-1">
+                                        <h2 class="text-sm sm:text-base font-bold text-[var(--ink)]">
+                                            { "¿Querés salir de la sala online?" }
+                                        </h2>
+                                        <p class="text-xs text-[var(--mid)] leading-relaxed">
+                                            { format!("Sala #{} · Si confirmás, te desconectarás al instante y volverás al lobby.", *room_id_state) }
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div class="flex items-center justify-end gap-2 pt-2 border-t border-[var(--line)]">
+                                    <button
+                                        type="button"
+                                        onclick={on_cancel_leave_online}
+                                        class="jf-btn !px-4 !py-1.5 !text-xs font-semibold"
+                                    >
+                                        { "No" }
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onclick={on_confirm_leave_online}
+                                        class="jf-btn on !px-4 !py-1.5 !text-xs font-semibold"
+                                    >
+                                        { "Sí" }
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
                     }
                 } else {
                     html! {}
